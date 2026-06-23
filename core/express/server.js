@@ -66,16 +66,43 @@ function Server(serverConfig = {}) {
   }
 
   // Todo: pass in directories that we can set as public paths to use in express app.static whatever
+  function buildErrorBody(statusCode, message, errorCode, extra = {}) {
+    return {
+      message,
+      errorCode,
+      statusCode,
+      ...extra,
+    };
+  }
+
+  function sendJsonError(response, statusCode, message, errorCode, extra = {}) {
+    return response.status(statusCode).json({
+      ...buildErrorBody(statusCode, message, errorCode, extra),
+    });
+  }
+
   app.use(express.json({ limit: JSONLimit }), (err, req, res, next) => {
     if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
-      res.status(400).json({
-        code: 'ERR',
-        error: true,
-        message: 'Error encountered in parsing request payload. Please check payload and try again',
-      });
-    } else {
-      next();
+      return sendJsonError(
+        res,
+        400,
+        'Error encountered in parsing request payload. Please check payload and try again',
+        'INVALID_JSON'
+      );
     }
+
+    if (err) {
+      const statusCode = err.status || err.statusCode || 400;
+      const errorCode = statusCode === 413 ? 'PAYLOAD_TOO_LARGE' : 'INVALID_REQUEST_PAYLOAD';
+      const message =
+        statusCode === 413
+          ? 'Request payload is too large.'
+          : 'Invalid request payload. Please check payload and try again';
+
+      return sendJsonError(res, statusCode, message, errorCode);
+    }
+
+    return next();
   });
 
   const handlerHelpers = {};
@@ -242,12 +269,15 @@ function Server(serverConfig = {}) {
         appLogger.error(requestLog, `error: ${statusCode} ${method} ${path}`);
 
         responseComponents.statusCode = statusCode;
-        responseComponents.body.status = 'error';
-        responseComponents.body.message = error.isApplicationError
-          ? error.message
-          : 'Some error occured.';
-        responseComponents.body.errors = error.details || undefined;
-        responseComponents.body.data = error.context;
+        responseComponents.body = buildErrorBody(
+          statusCode,
+          error.isApplicationError ? error.message : 'Some error occurred.',
+          error.isApplicationError ? error.errorCode : 'APPLICATION_ERROR',
+          {
+            errors: error.details || undefined,
+            data: error.context,
+          }
+        );
 
         expressResponse.status(responseComponents.statusCode).json(responseComponents.body); // Todo: Add a callback config that can be used to handle this in a custom way.
       } finally {
@@ -270,24 +300,42 @@ function Server(serverConfig = {}) {
    * @returns
    */
   function executeRequest(request, response, nextFunction) {
-    return app(request, response, nextFunction);
+    return app(request, response, (err) => {
+      if (err) {
+        appLogger.errorX(err, 'global-500-error');
+
+        return sendJsonError(
+          response,
+          err.status || err.statusCode || 500,
+          err.isApplicationError ? err.message : 'Some error occurred.',
+          err.isApplicationError ? err.errorCode : 'APPLICATION_ERROR'
+        );
+      }
+
+      if (!response.headersSent) {
+        return sendJsonError(response, 404, 'Resource not found.', 'RESOURCE_NOT_FOUND');
+      }
+
+      if (typeof nextFunction === 'function') {
+        return nextFunction();
+      }
+
+      return undefined;
+    });
   }
 
   function startServer() {
-    app.use((_, res, __) => {
+    app.use((request, res) => {
+      Boolean(request);
       // Global 404 Catcher
-      res.status(404).json({
-        status: 'error',
-        message: 'Resource not found.',
-      });
+      sendJsonError(res, 404, 'Resource not found.', 'RESOURCE_NOT_FOUND');
     });
-    app.use((err, _, res, __) => {
+    app.use((err, request, res, next) => {
+      Boolean(request);
+      Boolean(next);
       appLogger.errorX(err, 'global-500-error');
       // Global 500 Catcher
-      res.status(500).json({
-        status: 'error',
-        message: 'Some error occurred.',
-      });
+      sendJsonError(res, 500, 'Some error occurred.', 'APPLICATION_ERROR');
     });
     app.listen(port, () => {
       appLogger(`Listening at port ${port}`);

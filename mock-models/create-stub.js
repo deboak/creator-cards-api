@@ -54,6 +54,11 @@ function createStubObject(defaultData) {
 
   dataStubs.raw.default = {
     countDocuments: () => 0,
+    findOneAndUpdate: (query, updateValues) =>
+      createDocument({
+        ...query,
+        ...updateValues,
+      }),
   };
 
   return dataStubs;
